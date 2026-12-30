@@ -1,28 +1,46 @@
 import React, { useState, useEffect } from 'react';
 import {
-  Play, Pause, Square, RotateCcw, Zap, Radio, AlertTriangle, CheckCircle2, ShieldAlert
+  Play, Pause, Square, RotateCcw, Zap, Radio, AlertTriangle,
+  CheckCircle2, ShieldAlert, Settings, Users, Lock
 } from 'lucide-react';
-import type { ExerciseState } from '../types/fogline';
-import { apiFetch } from '../lib/api';
+import type { Account, ExerciseState } from '../types/fogline';
+import { apiFetch, API_BASE } from '../lib/api';
 
 interface InstructorProps {
   state: ExerciseState;
+  account?: Account;
+  accounts?: Account[];
+  onSwitchAccount?: (acc: Account) => void;
   onRefresh: () => void;
   onResetDemo: () => void;
 }
 
-export const InstructorDashboardPage: React.FC<InstructorProps> = ({ state, onRefresh, onResetDemo }) => {
+export const InstructorDashboardPage: React.FC<InstructorProps> = ({
+  state,
+  account,
+  accounts = [],
+  onSwitchAccount,
+  onRefresh,
+  onResetDemo,
+}) => {
   const [channel, setChannel] = useState('VHF-TACTICAL');
   const [degType, setDegType] = useState('DELAY');
   const [delaySec, setDelaySec] = useState(30);
   const [dropoutRate, setDropoutRate] = useState(0.5);
-  const [adaptiveEw, setAdaptiveEw] = useState<{ enabled: boolean; recommendation: any; reason: string } | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [msg, setMsg] = useState<string | null>(null);
+  const [adaptiveEw, setAdaptiveEw] = useState<{
+    enabled: boolean;
+    recommendation: { target_channel: string; suggested_action: string; delay_sec: number; dropout_rate: number } | null;
+    reason: string;
+  } | null>(null);
 
   const ex = state.exercise;
+  const isInstructor = !account || account.role === 'INSTRUCTOR';
 
   const fetchAdaptive = async () => {
     try {
-      const res = await apiFetch<any>(`/exercises/${ex.id}/adaptive-ew`);
+      const res = await apiFetch<NonNullable<typeof adaptiveEw>>(`/exercises/${ex.id}/adaptive-ew`);
       setAdaptiveEw(res);
     } catch {
       // ignore offline
@@ -33,28 +51,52 @@ export const InstructorDashboardPage: React.FC<InstructorProps> = ({ state, onRe
     fetchAdaptive();
   }, [ex.id, ex.sim_time_sec]);
 
+  useEffect(() => {
+    if (!msg) return;
+    const t = setTimeout(() => setMsg(null), 3500);
+    return () => clearTimeout(t);
+  }, [msg]);
+
   const control = async (action: string) => {
-    await apiFetch(`/exercises/${ex.id}/control/${action}`, { method: 'POST' });
-    onRefresh();
+    setBusy(action);
+    try {
+      await apiFetch(`/exercises/${ex.id}/control/${action}`, { method: 'POST' });
+      setMsg(`Exercise state updated: ${action.toUpperCase()}`);
+      onRefresh();
+    } finally {
+      setBusy(null);
+    }
   };
 
   const injectDegradation = async () => {
-    await apiFetch(`/exercises/${ex.id}/degrade`, {
-      method: 'POST',
-      body: JSON.stringify({
-        channel_name: channel,
-        degradation_type: degType,
-        delay_sec: delaySec,
-        dropout_rate: dropoutRate,
-        reason: `Instructor injected ${degType} on ${channel}`,
-      }),
-    });
-    onRefresh();
+    setBusy('degrade');
+    try {
+      await apiFetch(`/exercises/${ex.id}/degrade`, {
+        method: 'POST',
+        body: JSON.stringify({
+          channel_name: channel,
+          degradation_type: degType,
+          delay_sec: delaySec,
+          dropout_rate: dropoutRate,
+          reason: `Instructor injected ${degType} on ${channel}`,
+        }),
+      });
+      setMsg(`Applied ${degType} to ${channel}`);
+      onRefresh();
+    } finally {
+      setBusy(null);
+    }
   };
 
-  const triggerEvent = async (eventId: string) => {
-    await apiFetch(`/exercises/${ex.id}/events/${eventId}/trigger`, { method: 'POST' });
-    onRefresh();
+  const triggerEvent = async (eventId: string, code: string) => {
+    setBusy(eventId);
+    try {
+      await apiFetch(`/exercises/${ex.id}/events/${eventId}/trigger`, { method: 'POST' });
+      setMsg(`Triggered event ${code}`);
+      onRefresh();
+    } finally {
+      setBusy(null);
+    }
   };
 
   const toggleAdaptive = async () => {
@@ -63,135 +105,248 @@ export const InstructorDashboardPage: React.FC<InstructorProps> = ({ state, onRe
     onRefresh();
   };
 
+  const loadShowcaseWave = async () => {
+    setBusy('showcase');
+    try {
+      await apiFetch(`/exercises/${ex.id}/control/demo`, { method: 'POST' });
+      const pending = state.events.filter((ev) => ['EVT-01', 'EVT-02', 'EVT-03', 'EVT-04'].includes(ev.event_code) && !ev.triggered);
+      for (const ev of pending) {
+        await apiFetch(`/exercises/${ex.id}/events/${ev.id}/trigger`, { method: 'POST' });
+      }
+      await apiFetch(`/exercises/${ex.id}/degrade`, {
+        method: 'POST',
+        body: JSON.stringify({
+          channel_name: 'VHF-TACTICAL',
+          degradation_type: 'DELAY',
+          delay_sec: 45,
+          dropout_rate: 0.0,
+          reason: 'Simulated EW interference on Sector C3 (VHF-TACTICAL)',
+        }),
+      });
+      setMsg('Loaded showcase wave: 4 multi-domain events + 45s VHF-TACTICAL delay.');
+      onRefresh();
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const delivered = state.reports.filter((r) => r.status === 'DELIVERED').length;
   const delayed = state.reports.filter((r) => r.status === 'DELAYED').length;
   const dropped = state.reports.filter((r) => r.status === 'DROPPED').length;
   const conflicting = state.reports.filter((r) => r.is_conflicting).length;
 
   return (
-    <div className="p-6 space-y-6 max-w-7xl mx-auto">
+    <div className="max-w-[1680px] mx-auto px-4 sm:px-6 py-5 space-y-5">
+      {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-xl font-bold text-[#E8EEF7]">Instructor Dashboard — EXCON</h1>
-          <p className="text-xs text-[#8998AC] font-mono">
-            {state.scenario?.name} • {ex.current_phase}
+          <div className="inline-flex items-center gap-1.5 text-[10px] font-mono uppercase tracking-widest text-sky-300 mb-1">
+            <Settings className="w-3.5 h-3.5" /> Exercise Control (EXCON) & Scenario Settings
+          </div>
+          <h1 className="text-2xl font-bold text-white tracking-tight">Settings & Simulation Control</h1>
+          <p className="text-xs font-mono text-slate-400 mt-0.5">
+            {state.scenario?.name || 'OPERATION SENTINEL'} • {ex.current_phase} • API: {API_BASE}
           </p>
         </div>
+
         <div className="flex flex-wrap gap-2">
-          <button onClick={() => control('start')} className="px-3 py-1.5 rounded bg-[#4A8F72] text-[#080D16] text-xs font-semibold flex items-center gap-1.5">
+          <button
+            onClick={() => control('start')}
+            disabled={busy === 'start'}
+            className="px-3.5 py-2 rounded-xl bg-emerald-500/90 hover:bg-emerald-400 text-[#03120b] text-xs font-bold flex items-center gap-1.5 transition cursor-pointer"
+          >
             <Play className="w-3.5 h-3.5" /> Start
           </button>
-          <button onClick={() => control('pause')} className="px-3 py-1.5 rounded bg-[#C2974C] text-[#080D16] text-xs font-semibold flex items-center gap-1.5">
+          <button
+            onClick={() => control('pause')}
+            disabled={busy === 'pause'}
+            className="px-3.5 py-2 rounded-xl bg-amber-500/90 hover:bg-amber-400 text-[#181002] text-xs font-bold flex items-center gap-1.5 transition cursor-pointer"
+          >
             <Pause className="w-3.5 h-3.5" /> Pause
           </button>
-          <button onClick={() => control('resume')} className="px-3 py-1.5 rounded bg-[#5B8DB8] text-[#080D16] text-xs font-semibold flex items-center gap-1.5">
+          <button
+            onClick={() => control('resume')}
+            disabled={busy === 'resume'}
+            className="px-3.5 py-2 rounded-xl bg-sky-500/90 hover:bg-sky-400 text-[#04111f] text-xs font-bold flex items-center gap-1.5 transition cursor-pointer"
+          >
             <Play className="w-3.5 h-3.5" /> Resume
           </button>
-          <button onClick={() => control('end')} className="px-3 py-1.5 rounded bg-[#B85656] text-[#080D16] text-xs font-semibold flex items-center gap-1.5">
+          <button
+            onClick={() => control('end')}
+            disabled={busy === 'end'}
+            className="px-3.5 py-2 rounded-xl bg-red-500/90 hover:bg-red-400 text-white text-xs font-bold flex items-center gap-1.5 transition cursor-pointer"
+          >
             <Square className="w-3.5 h-3.5" /> End
           </button>
-          <button onClick={onResetDemo} className="px-3 py-1.5 rounded bg-[#141F30] border border-slate-700 text-[#E8EEF7] text-xs font-medium flex items-center gap-1.5">
-            <RotateCcw className="w-3.5 h-3.5" /> Reset Demo
+          <button
+            onClick={loadShowcaseWave}
+            disabled={busy === 'showcase'}
+            className="btn-electric px-3.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+          >
+            <Zap className="w-3.5 h-3.5" /> {busy === 'showcase' ? 'Loading...' : 'Load Showcase Wave'}
+          </button>
+          <button
+            onClick={onResetDemo}
+            className="px-3.5 py-2 rounded-xl glass-subcard text-slate-100 text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+          >
+            <RotateCcw className="w-3.5 h-3.5 text-sky-400" /> Reset Demo
           </button>
         </div>
       </div>
+
+      {msg && (
+        <div className="px-4 py-2 rounded-xl bg-emerald-950/60 border border-emerald-400/40 text-xs text-emerald-200 flex items-center gap-2 animate-fade-in-up">
+          <CheckCircle2 className="w-4 h-4 text-emerald-400" /> {msg}
+        </div>
+      )}
 
       {/* Metrics */}
       <div className="grid grid-cols-2 md:grid-cols-6 gap-3">
         {[
-          { label: 'DURATION', val: `${ex.sim_time_sec}s`, color: 'text-[#5B8DB8]' },
-          { label: 'PARTICIPANTS', val: state.sessions.length, color: 'text-[#E8EEF7]' },
-          { label: 'DELIVERED', val: delivered, color: 'text-[#4A8F72]' },
-          { label: 'DELAYED', val: delayed, color: 'text-[#C2974C]' },
-          { label: 'DROPPED', val: dropped, color: 'text-[#B85656]' },
-          { label: 'CONFLICTING', val: conflicting, color: 'text-[#C2974C]' },
+          { label: 'DURATION', val: `${ex.sim_time_sec}s`, color: 'text-sky-300' },
+          { label: 'PARTICIPANTS', val: state.sessions.length, color: 'text-white' },
+          { label: 'DELIVERED', val: delivered, color: 'text-emerald-400' },
+          { label: 'DELAYED', val: delayed, color: 'text-amber-400' },
+          { label: 'DROPPED', val: dropped, color: 'text-red-400' },
+          { label: 'CONFLICTING', val: conflicting, color: 'text-violet-400' },
         ].map((m) => (
-          <div key={m.label} className="bg-[#141F30] border border-slate-800 rounded-lg p-3.5">
-            <div className="text-[10px] font-mono text-[#8998AC]">{m.label}</div>
-            <div className={`text-xl font-bold font-mono mt-1 ${m.color}`}>{m.val}</div>
+          <div key={m.label} className="glass-panel rounded-2xl p-3.5">
+            <div className="text-[10px] font-mono text-slate-400">{m.label}</div>
+            <div className={`text-2xl font-bold font-mono mt-1 ${m.color}`}>{m.val}</div>
           </div>
         ))}
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        {/* Participant Status */}
-        <div className="bg-[#141F30] border border-slate-800 rounded-lg p-4 space-y-3">
-          <h2 className="text-xs font-mono uppercase tracking-wider text-[#8998AC]">Participant Status</h2>
+      {/* Role Switcher + Comms Degradation + Adaptive EW */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+        {/* Participant / Role Switcher */}
+        <div className="glass-panel rounded-2xl p-5 space-y-3">
+          <h2 className="text-xs font-mono uppercase tracking-wider text-slate-300 flex items-center gap-2">
+            <Users className="w-4 h-4 text-sky-400" /> Participant Roles & Access
+          </h2>
           <div className="space-y-2">
-            {state.sessions.map((s) => (
-              <div key={s.id} className="p-3 rounded bg-[#101827] border border-slate-800/80 flex items-center justify-between">
-                <div>
-                  <div className="text-xs font-semibold text-[#E8EEF7]">{s.role} COMMANDER</div>
-                  <div className="text-[11px] text-[#8998AC] font-mono">
-                    Reports: {s.reports_received} • Decisions: {s.decisions_submitted}
+            {(accounts.length > 0 ? accounts : []).map((acc) => {
+              const sess = state.sessions.find((s) => s.role === acc.role);
+              const selected = account?.id === acc.id;
+              return (
+                <button
+                  key={acc.id}
+                  onClick={() => onSwitchAccount && onSwitchAccount(acc)}
+                  className={`w-full text-left p-3 rounded-xl border transition flex items-center justify-between cursor-pointer ${
+                    selected ? 'glass-subcard-active' : 'glass-subcard'
+                  }`}
+                >
+                  <div>
+                    <div className="text-xs font-semibold text-white">{acc.display_name}</div>
+                    <div className="text-[10.5px] font-mono text-sky-300">
+                      {acc.role} • {acc.callsign}
+                    </div>
+                    {sess && (
+                      <div className="text-[10px] font-mono text-slate-400 mt-0.5">
+                        Reports: {sess.reports_received} • Decisions: {sess.decisions_submitted}
+                      </div>
+                    )}
                   </div>
-                </div>
-                <div className="text-right">
-                  <span className="inline-flex items-center gap-1 text-[10px] font-mono text-[#4A8F72]">
-                    <CheckCircle2 className="w-3 h-3" /> ONLINE
-                  </span>
-                  <div className="text-[11px] font-mono text-[#5B8DB8]">Conf: {s.current_confidence}%</div>
-                </div>
-              </div>
-            ))}
+                  <div className="text-right">
+                    <span className="inline-flex items-center gap-1 text-[10px] font-mono text-emerald-400">
+                      <CheckCircle2 className="w-3 h-3" /> {selected ? 'ACTIVE' : 'ONLINE'}
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
           </div>
         </div>
 
         {/* Degradation Injection */}
-        <div className="bg-[#141F30] border border-slate-800 rounded-lg p-4 space-y-3">
-          <h2 className="text-xs font-mono uppercase tracking-wider text-[#8998AC] flex items-center gap-2">
-            <Radio className="w-3.5 h-3.5 text-[#B85656]" /> Communication Degradation
+        <div className="glass-panel rounded-2xl p-5 space-y-3">
+          <h2 className="text-xs font-mono uppercase tracking-wider text-slate-300 flex items-center gap-2">
+            <Radio className="w-4 h-4 text-red-400" /> Communication Degradation
           </h2>
           <div className="space-y-2.5 text-xs">
             <div>
-              <label className="block text-[#8998AC] mb-1">Channel</label>
-              <select value={channel} onChange={(e) => setChannel(e.target.value)} className="w-full bg-[#080D16] border border-slate-700 rounded px-2.5 py-1.5 text-[#E8EEF7]">
+              <label className="block text-slate-400 mb-1">Channel</label>
+              <select
+                value={channel}
+                onChange={(e) => setChannel(e.target.value)}
+                className="w-full bg-[#071329] border border-blue-500/35 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-sky-400"
+              >
                 {state.channels.map((c) => (
-                  <option key={c.id} value={c.name}>{c.name} ({c.status})</option>
+                  <option key={c.id} value={c.name}>
+                    {c.name} ({c.status})
+                  </option>
                 ))}
               </select>
             </div>
             <div>
-              <label className="block text-[#8998AC] mb-1">Condition</label>
-              <select value={degType} onChange={(e) => setDegType(e.target.value)} className="w-full bg-[#080D16] border border-slate-700 rounded px-2.5 py-1.5 text-[#E8EEF7]">
+              <label className="block text-slate-400 mb-1">Condition</label>
+              <select
+                value={degType}
+                onChange={(e) => setDegType(e.target.value)}
+                className="w-full bg-[#071329] border border-blue-500/35 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-sky-400"
+              >
                 <option value="DELAY">Message Delay</option>
                 <option value="DROPOUT">Message Dropout</option>
                 <option value="MANIPULATION">Information Manipulation</option>
                 <option value="RECOVERY">Communication Recovery</option>
               </select>
             </div>
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-2 gap-2.5">
               <div>
-                <label className="block text-[#8998AC] mb-1">Delay (sec)</label>
-                <input type="number" value={delaySec} onChange={(e) => setDelaySec(Number(e.target.value))} className="w-full bg-[#080D16] border border-slate-700 rounded px-2.5 py-1.5 text-[#E8EEF7]" />
+                <label className="block text-slate-400 mb-1">Delay (sec)</label>
+                <input
+                  type="number"
+                  value={delaySec}
+                  onChange={(e) => setDelaySec(Number(e.target.value))}
+                  className="w-full bg-[#071329] border border-blue-500/35 rounded-xl px-3 py-2 text-white"
+                />
               </div>
               <div>
-                <label className="block text-[#8998AC] mb-1">Dropout (0-1)</label>
-                <input type="number" step="0.1" min="0" max="1" value={dropoutRate} onChange={(e) => setDropoutRate(Number(e.target.value))} className="w-full bg-[#080D16] border border-slate-700 rounded px-2.5 py-1.5 text-[#E8EEF7]" />
+                <label className="block text-slate-400 mb-1">Dropout (0–1)</label>
+                <input
+                  type="number"
+                  step="0.1"
+                  min="0"
+                  max="1"
+                  value={dropoutRate}
+                  onChange={(e) => setDropoutRate(Number(e.target.value))}
+                  className="w-full bg-[#071329] border border-blue-500/35 rounded-xl px-3 py-2 text-white"
+                />
               </div>
             </div>
-            <button onClick={injectDegradation} className="w-full py-2 rounded bg-[#B85656]/20 border border-[#B85656]/50 text-[#B85656] font-semibold hover:bg-[#B85656]/30 transition">
+            <button
+              onClick={injectDegradation}
+              disabled={busy === 'degrade'}
+              className="w-full py-2.5 rounded-xl bg-red-500/20 border border-red-400/50 text-red-200 font-semibold hover:bg-red-500/30 transition cursor-pointer"
+            >
               Apply Degradation
             </button>
           </div>
         </div>
 
         {/* Adaptive EW Opponent */}
-        <div className="bg-[#141F30] border border-slate-800 rounded-lg p-4 space-y-3">
+        <div className="glass-panel rounded-2xl p-5 space-y-3">
           <div className="flex items-center justify-between">
-            <h2 className="text-xs font-mono uppercase tracking-wider text-[#8998AC] flex items-center gap-2">
-              <ShieldAlert className="w-3.5 h-3.5 text-[#C2974C]" /> Adaptive EW Opponent
+            <h2 className="text-xs font-mono uppercase tracking-wider text-slate-300 flex items-center gap-2">
+              <ShieldAlert className="w-4 h-4 text-amber-400" /> Adaptive EW Opponent
             </h2>
-            <button onClick={toggleAdaptive} className="text-[10px] font-mono px-2 py-0.5 rounded bg-[#080D16] border border-slate-700 text-[#5B8DB8]">
+            <button
+              onClick={toggleAdaptive}
+              className={`text-[10px] font-mono px-2.5 py-1 rounded-lg border cursor-pointer ${
+                ex.adaptive_ew_enabled
+                  ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-300'
+                  : 'bg-slate-700/30 border-slate-600 text-slate-400'
+              }`}
+            >
               {ex.adaptive_ew_enabled ? 'ENABLED' : 'DISABLED'}
             </button>
           </div>
-          <p className="text-xs text-[#8998AC] leading-relaxed">
-            {adaptiveEw?.reason || 'Monitoring channel reliance...'}
+          <p className="text-xs text-slate-300 leading-relaxed">
+            {adaptiveEw?.reason || 'Monitoring channel traffic for single-channel over-reliance...'}
           </p>
           {adaptiveEw?.recommendation && (
-            <div className="p-3 rounded bg-[#101827] border border-[#C2974C]/30 text-xs space-y-2">
-              <div className="font-mono text-[#C2974C]">
+            <div className="p-3.5 rounded-xl bg-amber-950/35 border border-amber-400/40 text-xs space-y-2.5">
+              <div className="font-mono text-amber-300 font-semibold">
                 TARGET: {adaptiveEw.recommendation.target_channel} ({adaptiveEw.recommendation.suggested_action})
               </div>
               <button
@@ -199,17 +354,18 @@ export const InstructorDashboardPage: React.FC<InstructorProps> = ({ state, onRe
                   await apiFetch(`/exercises/${ex.id}/degrade`, {
                     method: 'POST',
                     body: JSON.stringify({
-                      channel_name: adaptiveEw.recommendation.target_channel,
-                      degradation_type: adaptiveEw.recommendation.suggested_action,
-                      delay_sec: adaptiveEw.recommendation.delay_sec,
-                      dropout_rate: adaptiveEw.recommendation.dropout_rate,
+                      channel_name: adaptiveEw.recommendation!.target_channel,
+                      degradation_type: adaptiveEw.recommendation!.suggested_action,
+                      delay_sec: adaptiveEw.recommendation!.delay_sec,
+                      dropout_rate: adaptiveEw.recommendation!.dropout_rate,
                       reason: adaptiveEw.reason,
                       triggered_by: 'ADAPTIVE_EW',
                     }),
                   });
+                  setMsg(`Executed Adaptive EW recommendation on ${adaptiveEw.recommendation!.target_channel}`);
                   onRefresh();
                 }}
-                className="w-full py-1.5 rounded bg-[#C2974C] text-[#080D16] font-semibold"
+                className="w-full py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#181002] font-bold transition cursor-pointer"
               >
                 Execute EW Recommendation
               </button>
@@ -218,27 +374,42 @@ export const InstructorDashboardPage: React.FC<InstructorProps> = ({ state, onRe
         </div>
       </div>
 
-      {/* Scenario Event Injection */}
-      <div className="bg-[#141F30] border border-slate-800 rounded-lg p-4 space-y-3">
-        <h2 className="text-xs font-mono uppercase tracking-wider text-[#8998AC] flex items-center gap-2">
-          <Zap className="w-3.5 h-3.5 text-[#5B8DB8]" /> Scenario Event Timeline (Manual or Auto)
+      {/* Deterministic Scenario Event Timeline */}
+      <div className="glass-panel rounded-2xl p-5 space-y-3">
+        <h2 className="text-xs font-mono uppercase tracking-wider text-slate-300 flex items-center gap-2">
+          <Zap className="w-4 h-4 text-sky-400" /> Deterministic Scenario Event Timeline (Manual or Auto)
         </h2>
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
           {state.events.map((ev) => (
-            <div key={ev.id} className="p-3 rounded bg-[#101827] border border-slate-800 flex flex-col justify-between gap-2">
+            <div
+              key={ev.id}
+              className={`p-3.5 rounded-xl border flex flex-col justify-between gap-2.5 ${
+                ev.triggered
+                  ? 'bg-emerald-950/25 border-emerald-500/35'
+                  : 'bg-[#071329] border-blue-500/20'
+              }`}
+            >
               <div>
-                <div className="flex items-center justify-between text-[11px] font-mono">
-                  <span className="text-[#5B8DB8]">{ev.event_code} • T+{ev.sim_time_sec}s</span>
-                  <span className={ev.triggered ? 'text-[#4A8F72]' : 'text-[#8998AC]'}>
+                <div className="flex items-center justify-between text-[10.5px] font-mono">
+                  <span className="text-sky-300 font-semibold">
+                    {ev.event_code} • T+{ev.sim_time_sec}s • {ev.domain}
+                  </span>
+                  <span className={ev.triggered ? 'text-emerald-400' : 'text-slate-400'}>
                     {ev.triggered ? 'TRIGGERED' : 'PENDING'}
                   </span>
                 </div>
-                <div className="text-xs font-semibold text-[#E8EEF7] mt-1">{ev.title}</div>
+                <div className="text-xs font-semibold text-white mt-1">{ev.title}</div>
+                {isInstructor && (
+                  <div className="text-[10.5px] text-slate-400 mt-1 line-clamp-2">
+                    {ev.ground_truth_fact}
+                  </div>
+                )}
               </div>
               {!ev.triggered && (
                 <button
-                  onClick={() => triggerEvent(ev.id)}
-                  className="px-2.5 py-1 rounded bg-[#5B8DB8]/15 border border-[#5B8DB8]/40 text-[#5B8DB8] text-[11px] font-semibold hover:bg-[#5B8DB8]/25"
+                  onClick={() => triggerEvent(ev.id, ev.event_code)}
+                  disabled={busy === ev.id}
+                  className="px-3 py-1.5 rounded-lg bg-blue-500/20 border border-sky-400/45 text-sky-200 text-[11px] font-semibold hover:bg-blue-500/30 transition cursor-pointer"
                 >
                   Trigger Now
                 </button>
@@ -247,61 +418,42 @@ export const InstructorDashboardPage: React.FC<InstructorProps> = ({ state, onRe
           ))}
         </div>
       </div>
+
+      {/* Ground Truth (Instructor-restricted) */}
+      <div className="glass-panel rounded-2xl p-5 space-y-3">
+        <div className="flex items-center justify-between">
+          <div className="text-xs font-mono text-amber-300 flex items-center gap-1.5 uppercase tracking-wider">
+            {isInstructor ? <AlertTriangle className="w-4 h-4" /> : <Lock className="w-4 h-4" />}
+            Scenario Ground Truth State
+          </div>
+          <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-amber-500/15 border border-amber-400/35 text-amber-200">
+            {isInstructor ? 'EXCON VISIBLE' : 'RESTRICTED TO INSTRUCTOR'}
+          </span>
+        </div>
+        {isInstructor ? (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+            {state.scenario?.ground_truth_state &&
+              Object.entries(state.scenario.ground_truth_state).map(([k, v]) => (
+                <div key={k} className="p-3 rounded-xl bg-[#071329] border border-blue-500/20 text-xs">
+                  <span className="font-mono text-sky-300 uppercase">{k.replace(/_/g, ' ')}: </span>
+                  <span className="text-slate-100">{v}</span>
+                </div>
+              ))}
+          </div>
+        ) : (
+          <div className="text-xs text-slate-400">
+            Ground truth is hidden while viewing as a participant role ({account?.role}) to preserve realistic decision-making under uncertainty. Switch to <strong className="text-white">Brig. M. Thorne (INSTRUCTOR)</strong> above to inspect EXCON ground truth.
+          </div>
+        )}
+      </div>
     </div>
   );
 };
 
 export const ScenarioConfigPage: React.FC<{ state: ExerciseState }> = ({ state }) => (
-  <div className="p-6 max-w-5xl mx-auto space-y-6">
-    <h1 className="text-xl font-bold text-[#E8EEF7]">Scenario Configuration — {state.scenario?.name}</h1>
-    <div className="bg-[#141F30] border border-slate-800 rounded-lg p-5 space-y-3">
-      <p className="text-sm text-[#8998AC]">{state.scenario?.description}</p>
-      <div className="pt-3 border-t border-slate-800">
-        <div className="text-xs font-mono text-[#C2974C] mb-2 flex items-center gap-1.5">
-          <AlertTriangle className="w-3.5 h-3.5" /> GROUND TRUTH STATE (HIDDEN FROM PARTICIPANTS)
-        </div>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-          {state.scenario?.ground_truth_state &&
-            Object.entries(state.scenario.ground_truth_state).map(([k, v]) => (
-              <div key={k} className="p-2.5 rounded bg-[#080D16] border border-slate-800 text-xs">
-                <span className="font-mono text-[#5B8DB8] uppercase">{k}: </span>
-                <span className="text-[#E8EEF7]">{v}</span>
-              </div>
-            ))}
-        </div>
-      </div>
-    </div>
-  </div>
+  <InstructorDashboardPage state={state} onRefresh={() => {}} onResetDemo={() => {}} />
 );
 
 export const LiveMonitoringPage: React.FC<{ state: ExerciseState }> = ({ state }) => (
-  <div className="p-6 max-w-6xl mx-auto space-y-6">
-    <h1 className="text-xl font-bold text-[#E8EEF7]">Live Exercise Monitoring</h1>
-    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-      <div className="bg-[#141F30] border border-slate-800 rounded-lg p-4 space-y-2">
-        <h2 className="text-xs font-mono text-[#8998AC] uppercase">Channel Health</h2>
-        {state.channels.map((c) => (
-          <div key={c.id} className="flex items-center justify-between p-2.5 rounded bg-[#101827] text-xs">
-            <span className="font-mono text-[#E8EEF7]">{c.name}</span>
-            <span className="font-mono text-[#8998AC]">Delay: {c.delay_sec}s • Drop: {Math.round(c.dropout_rate * 100)}%</span>
-            <span className={`px-2 py-0.5 rounded text-[10px] font-mono ${c.status === 'NOMINAL' ? 'bg-[#4A8F72]/15 text-[#4A8F72]' : 'bg-[#B85656]/15 text-[#B85656]'}`}>
-              {c.status}
-            </span>
-          </div>
-        ))}
-      </div>
-      <div className="bg-[#141F30] border border-slate-800 rounded-lg p-4 space-y-2 max-h-96 overflow-y-auto">
-        <h2 className="text-xs font-mono text-[#8998AC] uppercase">All Dispatched Reports</h2>
-        {state.reports.map((r) => (
-          <div key={r.id} className="p-2.5 rounded bg-[#101827] border border-slate-800 text-xs">
-            <div className="flex justify-between font-mono text-[10px]">
-              <span className="text-[#5B8DB8]">{r.id} • {r.intended_recipient}</span>
-              <span className={r.status === 'DELIVERED' ? 'text-[#4A8F72]' : 'text-[#B85656]'}>{r.status}</span>
-            </div>
-            <div className="text-[#E8EEF7] font-medium mt-0.5">{r.title}</div>
-          </div>
-        ))}
-      </div>
-    </div>
-  </div>
+  <InstructorDashboardPage state={state} onRefresh={() => {}} onResetDemo={() => {}} />
 );
